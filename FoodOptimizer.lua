@@ -293,15 +293,48 @@ local UpdateMacros -- defined in the Macros section
 
 local BUTTON_SIZE, BUTTON_GAP = 36, 4
 
--- Potion buttons can't be re-pointed during combat, so instead of one bag slot they get a
--- macro with a "/use" line for each potion in ranked order. A potion you've run out of is
--- skipped and the next line uses the next one. The lines after a successful use fail on the
+-- Buttons and macros can't be changed during combat, so the potion macros don't /click a
+-- button: they hold a "/use" line for each potion in ranked order. A potion you've run out of
+-- is skipped and the next line uses the next one. The lines after a successful use fail on the
 -- shared potion cooldown, so those errors are hidden briefly (see SuppressCooldownErrors).
+-- (Having the macro /click a button of type "macro" instead does nothing on the 1.60 client.)
 local MAX_FALLBACK_ITEMS = 5
 
 local GetItemCooldown = (C_Container and C_Container.GetItemCooldown) or GetItemCooldown
 
--- Hides error text/speech for a moment after a potion button click. Only done when the
+-- Recent potion macro uses and the errors that followed them, for /fo debug
+local clickLog = {}
+local lastPotionClick = 0
+local function LogClick(fmt, ...)
+    clickLog[#clickLog + 1] = string.format("%.1f  ", GetTime()) .. string.format(fmt, ...)
+    if #clickLog > 30 then
+        table.remove(clickLog, 1)
+    end
+end
+
+-- Trace how far a potion macro gets: /use parsed -> item used
+for _, fname in ipairs({ "RunMacroText", "SecureCmdUseItem", "UseItemByName", "UseContainerItem" }) do
+    if type(_G[fname]) == "function" then
+        hooksecurefunc(fname, function(...)
+            if GetTime() - lastPotionClick < 1 then
+                local args = {}
+                for i = 1, select("#", ...) do
+                    args[i] = tostring((select(i, ...)))
+                end
+                LogClick("  %s(%s)", fname, (table.concat(args, ", "):gsub("\n", " | ")))
+            end
+        end)
+    end
+end
+if C_Container and C_Container.UseContainerItem then
+    hooksecurefunc(C_Container, "UseContainerItem", function(bag, slot)
+        if GetTime() - lastPotionClick < 1 then
+            LogClick("  C_Container.UseContainerItem(%s, %s)", tostring(bag), tostring(slot))
+        end
+    end)
+end
+
+-- Hides error text/speech for a moment after a potion macro is used. Only done when the
 -- potion was off cooldown, so clicking while it's still cooling down shows the usual error.
 local suppressToken = 0
 local function SuppressCooldownErrors()
@@ -392,21 +425,7 @@ local function CreateUseButton(cat, index)
     button:SetAttribute("useOnKeyDown", false)
     button:RegisterForDrag("RightButton")
     -- Only left click uses the item; right button is reserved for dragging
-    button:SetAttribute("type1", cat.combatFallback and "macro" or "item")
-
-    if cat.combatFallback then
-        button:SetScript("PreClick", function(self, mouseButton)
-            local ids = self.fallbackIDs
-            if mouseButton ~= "LeftButton" or not ids or #ids < 2 or not GetItemCooldown then
-                return
-            end
-            -- Potions share one cooldown, so any of them tells us if it's ready
-            local start = GetItemCooldown(ids[1])
-            if start == 0 then
-                SuppressCooldownErrors()
-            end
-        end)
-    end
+    button:SetAttribute("type1", "item")
 
     button.icon = button:CreateTexture(nil, "BACKGROUND")
     button.icon:SetAllPoints()
@@ -452,41 +471,9 @@ for i, cat in ipairs(CATEGORIES) do
     CreateUseButton(cat, i)
 end
 
-local function SetButtonLook(button, entry)
-    if entry then
-        button.icon:SetTexture(entry.icon)
-        button.icon:SetDesaturated(false)
-        button.count:SetText(entry.total)
-    else
-        button.icon:SetTexture(EMPTY_ICON)
-        button.icon:SetDesaturated(true)
-        button.count:SetText("")
-    end
-end
-
--- During combat: the first potion of the button's macro that is still in the bags,
--- which is what a click will use
-local function FirstFallbackInBags(cat, button)
-    local present = {}
-    for _, entry in ipairs(rankings[cat.key] or {}) do
-        present[entry.itemID] = entry
-    end
-    for _, id in ipairs(button.fallbackIDs or {}) do
-        if present[id] then
-            return present[id]
-        end
-    end
-end
-
 local function ApplyToButtons()
     if InCombatLockdown() then
         pendingUpdate = true
-        -- Icons and counts may still change; keep the potion buttons showing what they'll use
-        for _, cat in ipairs(CATEGORIES) do
-            if cat.combatFallback then
-                SetButtonLook(buttons[cat.key], FirstFallbackInBags(cat, buttons[cat.key]))
-            end
-        end
         return
     end
     pendingUpdate = false
@@ -494,22 +481,17 @@ local function ApplyToButtons()
     for _, cat in ipairs(CATEGORIES) do
         local button = buttons[cat.key]
         local best = GetBest(cat)
-        if cat.combatFallback then
-            local ids, lines = {}, {}
-            for _, entry in ipairs(rankings[cat.key] or {}) do
-                -- Ignored items are sorted last, so everything after the first one is ignored too
-                if #ids >= MAX_FALLBACK_ITEMS or IsIgnored(cat, entry.itemID) then
-                    break
-                end
-                ids[#ids + 1] = entry.itemID
-                lines[#lines + 1] = "/use item:" .. entry.itemID
-            end
-            button.fallbackIDs = ids
-            button:SetAttribute("macrotext", #lines > 0 and table.concat(lines, "\n") or nil)
+        if best then
+            button:SetAttribute("item", best.bag .. " " .. best.slot)
+            button.icon:SetTexture(best.icon)
+            button.icon:SetDesaturated(false)
+            button.count:SetText(best.total)
         else
-            button:SetAttribute("item", best and (best.bag .. " " .. best.slot) or nil)
+            button:SetAttribute("item", nil)
+            button.icon:SetTexture(EMPTY_ICON)
+            button.icon:SetDesaturated(true)
+            button.count:SetText("")
         end
-        SetButtonLook(button, best)
     end
     UpdateMacros()
 end
@@ -531,11 +513,50 @@ end
 -- The question mark icon lets #showtooltip swap in the next item's icon, tooltip and count
 local MACRO_ICON = "INV_Misc_QuestionMark"
 
+local categoryByKey = {}
+for _, cat in ipairs(CATEGORIES) do
+    categoryByKey[cat.key] = cat
+end
+
+-- Called from the first line of the potion macros (/run), right before their /use lines
+function FoodOptimizer_PotionMacro(key)
+    local cat = categoryByKey[key]
+    if not cat then return end
+    local best = GetBest(cat)
+    local usable = 0
+    for _, entry in ipairs(rankings[key] or {}) do
+        if not IsIgnored(cat, entry.itemID) then
+            usable = usable + 1
+        end
+    end
+    -- Potions share one cooldown, so any of them tells us if it's ready
+    local start = best and GetItemCooldown and GetItemCooldown(best.itemID)
+    local suppress = usable >= 2 and start == 0
+    lastPotionClick = GetTime()
+    LogClick("%s macro: combat=%s cooldownStart=%s potions=%d errorsHidden=%s", key,
+        tostring(InCombatLockdown()), tostring(start), usable, tostring(suppress))
+    if suppress then
+        SuppressCooldownErrors()
+    end
+end
+
 local function MacroBody(cat)
     local best = GetBest(cat)
     local name = best and best.link and best.link:match("%[(.-)%]")
     local tooltip = best and ("#showtooltip " .. (name or ("item:" .. best.itemID))) or "#showtooltip"
-    return tooltip .. "\n/click " .. cat.buttonName
+    if not cat.combatFallback then
+        return tooltip .. "\n/click " .. cat.buttonName
+    end
+
+    local lines = { tooltip, '/run FoodOptimizer_PotionMacro("' .. cat.key .. '")' }
+    for _, entry in ipairs(rankings[cat.key] or {}) do
+        -- Ignored items are sorted last, so everything after the first one is ignored too
+        if #lines - 2 >= MAX_FALLBACK_ITEMS or IsIgnored(cat, entry.itemID) then
+            break
+        end
+        lines[#lines + 1] = "/use item:" .. entry.itemID
+    end
+    return table.concat(lines, "\n")
 end
 
 -- Keeps existing macros pointing at the current best item. Call out of combat only.
@@ -1000,9 +1021,23 @@ events:RegisterEvent("BAG_UPDATE_DELAYED")
 events:RegisterEvent("PLAYER_LEVEL_UP")
 events:RegisterEvent("PLAYER_REGEN_ENABLED")
 events:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+-- Only logged for /fo debug (see LogClick)
+events:RegisterEvent("UI_ERROR_MESSAGE")
+events:RegisterEvent("ADDON_ACTION_BLOCKED")
+events:RegisterEvent("ADDON_ACTION_FORBIDDEN")
 
-events:SetScript("OnEvent", function(_, event, arg1)
-    if event == "ADDON_LOADED" then
+events:SetScript("OnEvent", function(_, event, arg1, arg2)
+    if event == "UI_ERROR_MESSAGE" then
+        if GetTime() - lastPotionClick < 3 then
+            LogClick("  error after click: %s", tostring(arg2 or arg1))
+        end
+        return
+    elseif event == "ADDON_ACTION_BLOCKED" or event == "ADDON_ACTION_FORBIDDEN" then
+        if arg1 == ADDON_NAME then
+            LogClick("  %s: %s", event, tostring(arg2))
+        end
+        return
+    elseif event == "ADDON_LOADED" then
         if arg1 ~= ADDON_NAME then return end
         LogLoadState(event)
         InitDB()
@@ -1118,6 +1153,29 @@ local function BuildDebugText()
     local point, _, relPoint, x, y = anchor:GetPoint()
     add("Buttons at: %s/%s %.0f,%.0f, shown=%s, handle shown=%s",
         tostring(point), tostring(relPoint), x or 0, y or 0, tostring(anchor:IsShown()), tostring(handle:IsShown()))
+
+    local getCount = (C_Item and C_Item.GetItemCount) or GetItemCount
+    for _, cat in ipairs(CATEGORIES) do
+        if cat.combatFallback then
+            local index = GetMacroIndexByName(cat.macroName)
+            local body = index and index > 0 and GetMacroBody(index)
+            add("Macro \"%s\": %s", cat.macroName,
+                body and (body:gsub("\n", " | ")) or "not created")
+            for id in (body or ""):gmatch("/use item:(%d+)") do
+                id = tonumber(id)
+                local start, duration = GetItemCooldown and GetItemCooldown(id)
+                add("  item %d (%s): count=%s, cooldown=%s/%s", id, tostring(GetItemInfo(id)),
+                    tostring(getCount and getCount(id)), tostring(start), tostring(duration))
+            end
+        end
+    end
+    add("Recent potion macro uses (now %.1f):", GetTime())
+    if #clickLog == 0 then
+        add("  none")
+    end
+    for _, line in ipairs(clickLog) do
+        add("%s", line)
+    end
 
     return table.concat(lines, "\n")
 end

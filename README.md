@@ -75,12 +75,14 @@ If you'd rather write the macros yourself:
 /click FoodOptimizerManaPotionButton
 ```
 
+For potions, prefer the **Create macro** button: those macros fall back to your next potion during combat, `/click` doesn't.
+
 ## Notes
 
 - WoW doesn't let addons use items on their own, so eating always needs a key press or click. The addon only picks *what* gets eaten.
 - Items that restore both health and mana (like Conjured Mana Biscuits or Rejuvenation Potions) show up on both tabs. Untick them on the tab you don't want them used from.
 - Anything that instantly restores health or mana shows up as a potion, including mage mana gems and Demonic/Dark Runes. Untick what you don't want used. Healthstones aren't included.
-- The game doesn't let addons change a button's item during combat. The potion buttons and macros work around this: if you run out of one potion type mid-fight, they use the next one in your list (up to 5 potion types). Food and drink buttons switch to the next item when combat ends.
-- Potions are used by item, not from a specific bag slot. So unlike food, they don't always come from your smallest stack.
+- The game doesn't let addons change buttons or macros during combat. The **Health Potion** and **Mana Potion macros** work around this: if you run out of one potion type mid-fight, they use the next one in your list (up to 5 potion types). The on-screen buttons and `/click` macros switch to the next item only when combat ends.
+- The potion macros use potions by item, not from a specific bag slot. So unlike food, they don't always come from your smallest stack.
 - Tooltip reading only works on English game clients.
 - Built for Classic clients 1.15.x and 1.60.x.
