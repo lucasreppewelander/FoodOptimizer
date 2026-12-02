@@ -1,8 +1,8 @@
 ## Interface: 11507, 11508, 16001
 ## Title: Food Optimizer
-## Notes: Eats the food you have the fewest of first (frees bag space), then the lowest-healing one.
+## Notes: Uses the food, drink or potion you have the fewest of first (frees bag space), then the weakest one.
 ## Author: lucas
-## Version: 1.2.4
+## Version: 1.3.0
 ## SavedVariables: FoodOptimizerDB
 ## SavedVariablesPerCharacter: FoodOptimizerCharDB
 

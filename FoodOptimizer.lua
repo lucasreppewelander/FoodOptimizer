@@ -1,5 +1,5 @@
 -- Food Optimizer
--- Picks which food/drink to consume. Default order: the item type you hold the
+-- Picks which food/drink/potion to consume. Default order: the item type you hold the
 -- fewest of goes first (frees a bag slot soonest), ties broken by the lowest
 -- amount restored. The order can be changed by hand in the panel (/fo).
 -- Consuming is done through secure buttons (click them, or /click them from a
@@ -11,12 +11,26 @@ local NUM_BAGS = NUM_BAG_SLOTS or 4
 local EMPTY_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
 local CONSUMABLE_CLASS_ID = (Enum and Enum.ItemClass and Enum.ItemClass.Consumable) or 0
 
+-- macroName is limited to 16 characters by the game
 local CATEGORIES = {
-    { key = "food",  label = "Food",  stat = "hp",   statLabel = "health",
+    { key = "food",  label = "Food",  tabLabel = "Food",  stat = "hp",   statLabel = "health",
+      statHeader = "Qty / HP",
       buttonName = "FoodOptimizerFoodButton",  macroName = "FO Food" },
-    { key = "drink", label = "Drink", stat = "mana", statLabel = "mana",
+    { key = "drink", label = "Drink", tabLabel = "Drink", stat = "mana", statLabel = "mana",
+      statHeader = "Qty / Mana",
       buttonName = "FoodOptimizerDrinkButton", macroName = "FO Drink" },
+    { key = "healthPotion", label = "Health Potion", tabLabel = "Health Pots",
+      stat = "potHp", statLabel = "health", statHeader = "Qty / HP", combatFallback = true,
+      buttonName = "FoodOptimizerHealthPotionButton", macroName = "FO Health Potion" },
+    { key = "manaPotion", label = "Mana Potion", tabLabel = "Mana Pots",
+      stat = "potMana", statLabel = "mana", statHeader = "Qty / Mana", combatFallback = true,
+      buttonName = "FoodOptimizerManaPotionButton", macroName = "FO Mana Potion" },
 }
+
+-- Restore amount as shown to the player ("61", or "140-180" for potions)
+local function StatText(entry, stat)
+    return entry[stat .. "Text"] or tostring(entry[stat])
+end
 
 local DB     -- FoodOptimizerDB (account-wide: food order, ignored items), set on ADDON_LOADED
 local CharDB -- FoodOptimizerCharDB (per character: button position, shown, locked)
@@ -43,12 +57,13 @@ local function GetSlotInfo(bag, slot)
 end
 
 ---------------------------------------------------------------------------
--- Tooltip scanning: figure out if an item is food/drink and how much it restores
+-- Tooltip scanning: figure out if an item is food/drink/potion and how much it restores
 ---------------------------------------------------------------------------
 
 local scanTip = CreateFrame("GameTooltip", "FoodOptimizerScanTooltip", nil, "GameTooltipTemplate")
 
--- itemID -> { hp = number|nil, mana = number|nil, reqLevel = number|nil }, or false if neither
+-- itemID -> { hp, mana (food/drink), potHp, potMana (instant potions), reqLevel }, any of them
+-- nil, or false if the item restores none of these
 local itemCache = {}
 -- itemID -> number of scans that found an incomplete tooltip
 local incompleteScans = {}
@@ -74,7 +89,7 @@ local function ParseNumber(s)
     return tonumber((s:gsub(",", "")))
 end
 
--- Returns the cached entry, false if not food/drink, or nil if the item data isn't loaded yet
+-- Returns the cached entry, false if not food/drink/potion, or nil if the item data isn't loaded yet
 -- (in which case it is requested and the caller should retry later).
 local function ScanItem(bag, slot, itemID)
     local cached = itemCache[itemID]
@@ -106,7 +121,7 @@ local function ScanItem(bag, slot, itemID)
         return Incomplete(itemID)
     end
 
-    local hp, mana, reqLevel, hasUseLine
+    local hp, mana, potHp, potMana, potHpText, potManaText, reqLevel, hasUseLine
     for i = 2, numLines do
         local fontString = _G["FoodOptimizerScanTooltipTextLeft" .. i]
         local text = fontString and fontString:GetText()
@@ -117,12 +132,37 @@ local function ScanItem(bag, slot, itemID)
             -- "Use: Restores 61 health over 18 sec."
             -- "Use: Restores 151 mana over 21 sec."
             -- "Use: Restores 2148 health and 4410 mana over 30 sec."
-            -- Requiring "over <n>" skips instant potions ("Restores 140 to 180 health.")
+            -- Requiring "over <n>" keeps instant potions out of food/drink
             if text:find(" over %d") then
                 local h = text:match("Restores ([%d,%.]+) health")
                 if h then hp = ParseNumber(h) end
                 local m = text:match("([%d,%.]+) mana over")
                 if m then mana = ParseNumber(m) end
+            elseif text:find("^Use: Restores %d") then
+                -- Instant potions:
+                -- "Use: Restores 140 to 180 health."
+                -- "Use: Restores 280 to 360 mana."
+                -- "Use: Restores 90 to 150 mana and health." (Rejuvenation Potions)
+                -- "Use: Restores 900 to 1500 mana at the cost of 600 to 1000 life." (Demonic Rune)
+                local lo, hi, rest = text:match("^Use: Restores ([%d,]+) to ([%d,]+) (.*)")
+                if not lo then
+                    lo, rest = text:match("^Use: Restores ([%d,]+) (.*)")
+                    hi = lo
+                end
+                lo, hi = lo and ParseNumber(lo), hi and ParseNumber(hi)
+                if lo and hi and rest then
+                    -- Only the word(s) right after the amount count, not "...cost of 600 life"
+                    local first = rest:match("^(%a+)")
+                    local second = rest:match("^%a+ and (%a+)")
+                    local amount = (lo + hi) / 2 -- used for sorting
+                    local amountText = (lo == hi) and tostring(lo) or (lo .. "-" .. hi)
+                    if first == "health" or second == "health" then
+                        potHp, potHpText = amount, amountText
+                    end
+                    if first == "mana" or second == "mana" then
+                        potMana, potManaText = amount, amountText
+                    end
+                end
             end
             local lvl = text:match("Requires Level (%d+)")
             if lvl then
@@ -138,7 +178,10 @@ local function ScanItem(bag, slot, itemID)
     end
     incompleteScans[itemID] = nil
 
-    local result = (hp or mana) and { hp = hp, mana = mana, reqLevel = reqLevel } or false
+    local result = (hp or mana or potHp or potMana) and {
+        hp = hp, mana = mana, potHp = potHp, potMana = potMana,
+        potHpText = potHpText, potManaText = potManaText, reqLevel = reqLevel,
+    } or false
     itemCache[itemID] = result
     return result
 end
@@ -203,6 +246,8 @@ local function BuildRankings()
                     if not entry then
                         entry = {
                             itemID = itemID, hp = info.hp, mana = info.mana,
+                            potHp = info.potHp, potMana = info.potMana,
+                            potHpText = info.potHpText, potManaText = info.potManaText,
                             icon = icon, link = link, total = 0,
                         }
                         byID[itemID] = entry
@@ -247,6 +292,28 @@ local pendingUpdate = false
 local UpdateMacros -- defined in the Macros section
 
 local BUTTON_SIZE, BUTTON_GAP = 36, 4
+
+-- Potion buttons can't be re-pointed during combat, so instead of one bag slot they get a
+-- macro with a "/use" line for each potion in ranked order. A potion you've run out of is
+-- skipped and the next line uses the next one. The lines after a successful use fail on the
+-- shared potion cooldown, so those errors are hidden briefly (see SuppressCooldownErrors).
+local MAX_FALLBACK_ITEMS = 5
+
+local GetItemCooldown = (C_Container and C_Container.GetItemCooldown) or GetItemCooldown
+
+-- Hides error text/speech for a moment after a potion button click. Only done when the
+-- potion was off cooldown, so clicking while it's still cooling down shows the usual error.
+local suppressToken = 0
+local function SuppressCooldownErrors()
+    suppressToken = suppressToken + 1
+    local token = suppressToken
+    UIErrorsFrame:UnregisterEvent("UI_ERROR_MESSAGE")
+    C_Timer.After(1, function()
+        if token == suppressToken then
+            UIErrorsFrame:RegisterEvent("UI_ERROR_MESSAGE")
+        end
+    end)
+end
 
 -- Holder for the buttons; moving it moves them all together
 local anchor = CreateFrame("Frame", "FoodOptimizerAnchor", UIParent)
@@ -325,7 +392,21 @@ local function CreateUseButton(cat, index)
     button:SetAttribute("useOnKeyDown", false)
     button:RegisterForDrag("RightButton")
     -- Only left click uses the item; right button is reserved for dragging
-    button:SetAttribute("type1", "item")
+    button:SetAttribute("type1", cat.combatFallback and "macro" or "item")
+
+    if cat.combatFallback then
+        button:SetScript("PreClick", function(self, mouseButton)
+            local ids = self.fallbackIDs
+            if mouseButton ~= "LeftButton" or not ids or #ids < 2 or not GetItemCooldown then
+                return
+            end
+            -- Potions share one cooldown, so any of them tells us if it's ready
+            local start = GetItemCooldown(ids[1])
+            if start == 0 then
+                SuppressCooldownErrors()
+            end
+        end)
+    end
 
     button.icon = button:CreateTexture(nil, "BACKGROUND")
     button.icon:SetAllPoints()
@@ -344,7 +425,7 @@ local function CreateUseButton(cat, index)
             GameTooltip:SetBagItem(best.bag, best.slot)
             GameTooltip:AddLine(" ")
             GameTooltip:AddLine(string.format("Food Optimizer: %d left, %s %s",
-                best.total, best[cat.stat], cat.statLabel), 0.4, 1, 0.4)
+                best.total, StatText(best, cat.stat), cat.statLabel), 0.4, 1, 0.4)
         else
             GameTooltip:SetText("Food Optimizer - " .. cat.label)
             GameTooltip:AddLine("Nothing usable in your bags.", 1, 1, 1)
@@ -371,9 +452,41 @@ for i, cat in ipairs(CATEGORIES) do
     CreateUseButton(cat, i)
 end
 
+local function SetButtonLook(button, entry)
+    if entry then
+        button.icon:SetTexture(entry.icon)
+        button.icon:SetDesaturated(false)
+        button.count:SetText(entry.total)
+    else
+        button.icon:SetTexture(EMPTY_ICON)
+        button.icon:SetDesaturated(true)
+        button.count:SetText("")
+    end
+end
+
+-- During combat: the first potion of the button's macro that is still in the bags,
+-- which is what a click will use
+local function FirstFallbackInBags(cat, button)
+    local present = {}
+    for _, entry in ipairs(rankings[cat.key] or {}) do
+        present[entry.itemID] = entry
+    end
+    for _, id in ipairs(button.fallbackIDs or {}) do
+        if present[id] then
+            return present[id]
+        end
+    end
+end
+
 local function ApplyToButtons()
     if InCombatLockdown() then
         pendingUpdate = true
+        -- Icons and counts may still change; keep the potion buttons showing what they'll use
+        for _, cat in ipairs(CATEGORIES) do
+            if cat.combatFallback then
+                SetButtonLook(buttons[cat.key], FirstFallbackInBags(cat, buttons[cat.key]))
+            end
+        end
         return
     end
     pendingUpdate = false
@@ -381,17 +494,22 @@ local function ApplyToButtons()
     for _, cat in ipairs(CATEGORIES) do
         local button = buttons[cat.key]
         local best = GetBest(cat)
-        if best then
-            button:SetAttribute("item", best.bag .. " " .. best.slot)
-            button.icon:SetTexture(best.icon)
-            button.icon:SetDesaturated(false)
-            button.count:SetText(best.total)
+        if cat.combatFallback then
+            local ids, lines = {}, {}
+            for _, entry in ipairs(rankings[cat.key] or {}) do
+                -- Ignored items are sorted last, so everything after the first one is ignored too
+                if #ids >= MAX_FALLBACK_ITEMS or IsIgnored(cat, entry.itemID) then
+                    break
+                end
+                ids[#ids + 1] = entry.itemID
+                lines[#lines + 1] = "/use item:" .. entry.itemID
+            end
+            button.fallbackIDs = ids
+            button:SetAttribute("macrotext", #lines > 0 and table.concat(lines, "\n") or nil)
         else
-            button:SetAttribute("item", nil)
-            button.icon:SetTexture(EMPTY_ICON)
-            button.icon:SetDesaturated(true)
-            button.count:SetText("")
+            button:SetAttribute("item", best and (best.bag .. " " .. best.slot) or nil)
         end
+        SetButtonLook(button, best)
     end
     UpdateMacros()
 end
@@ -464,7 +582,7 @@ local selectedCat = CATEGORIES[1]
 local RefreshPanel -- forward declaration
 
 local panel = CreateFrame("Frame", "FoodOptimizerPanel", UIParent, "BasicFrameTemplateWithInset")
-panel:SetSize(380, 440)
+panel:SetSize(380, 466)
 panel:SetPoint("CENTER")
 panel:SetFrameStrata("DIALOG")
 panel:SetClampedToScreen(true)
@@ -484,9 +602,9 @@ panel.title:SetText("Food Optimizer")
 local tabButtons = {}
 for i, cat in ipairs(CATEGORIES) do
     local tab = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-    tab:SetSize(80, 22)
-    tab:SetPoint("TOPLEFT", 12 + (i - 1) * 84, -30)
-    tab:SetText(cat.label)
+    tab:SetSize(86, 22)
+    tab:SetPoint("TOPLEFT", 12 + (i - 1) * 89, -30)
+    tab:SetText(cat.tabLabel)
     tab:SetScript("OnClick", function()
         selectedCat = cat
         RefreshPanel()
@@ -495,14 +613,14 @@ for i, cat in ipairs(CATEGORIES) do
 end
 
 local macroButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-macroButton:SetSize(150, 22)
-macroButton:SetPoint("TOPRIGHT", -12, -30)
+macroButton:SetSize(200, 22)
+macroButton:SetPoint("TOPRIGHT", -12, -56)
 macroButton:SetScript("OnClick", function() CreateOrUpdateMacro(selectedCat) end)
 
 -- Column headers
 local function Header(text, x)
     local fs = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    fs:SetPoint("TOPLEFT", 14 + x, -60)
+    fs:SetPoint("TOPLEFT", 14 + x, -86)
     fs:SetText(text)
     return fs
 end
@@ -513,7 +631,7 @@ Header("Use", 306)
 
 -- Scrolling list
 local scroll = CreateFrame("ScrollFrame", "FoodOptimizerPanelScroll", panel, "UIPanelScrollFrameTemplate")
-scroll:SetPoint("TOPLEFT", 12, -76)
+scroll:SetPoint("TOPLEFT", 12, -102)
 scroll:SetPoint("BOTTOMRIGHT", -32, 86)
 
 local content = CreateFrame("Frame", nil, scroll)
@@ -584,7 +702,7 @@ local function CreateRow(i)
 
     row.info = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     row.info:SetPoint("LEFT", 186, 0)
-    row.info:SetWidth(72)
+    row.info:SetWidth(76)
     row.info:SetJustifyH("LEFT")
 
     row.up = ArrowButton(row, "Up")
@@ -672,7 +790,7 @@ RefreshPanel = function()
         tab:SetEnabled(key ~= cat.key)
     end
     macroButton:SetText("Create " .. cat.label .. " macro")
-    statHeader:SetText(cat.label == "Food" and "Qty / HP" or "Qty / Mana")
+    statHeader:SetText(cat.statHeader)
     showCheck:SetChecked(CharDB.shown)
     lockCheck:SetChecked(CharDB.locked)
 
@@ -696,7 +814,7 @@ RefreshPanel = function()
         end
         row.icon:SetTexture(entry.icon)
         row.name:SetText(entry.link and entry.link:match("%[(.-)%]") or GetItemInfo(entry.itemID) or entry.itemID)
-        row.info:SetText(string.format("x%d / %s", entry.total, entry[cat.stat]))
+        row.info:SetText(string.format("x%d / %s", entry.total, StatText(entry, cat.stat)))
         row.use:SetChecked(not ignored)
         row.up:SetEnabled(not ignored and i > 1)
         row.down:SetEnabled(not ignored and i < numUsable)
@@ -708,13 +826,93 @@ RefreshPanel = function()
     end
 
     content:SetHeight(math.max(1, #list * ROW_HEIGHT))
-    emptyText:SetText(#list == 0 and ("No " .. cat.label:lower() .. " in your bags.") or "")
+    emptyText:SetText(#list == 0 and ("No " .. cat.tabLabel:lower() .. " in your bags.") or "")
 end
 
 panel:SetScript("OnShow", function()
     BuildRankings()
     RefreshPanel()
 end)
+
+---------------------------------------------------------------------------
+-- Minimap button (left-click: panel, right-click: on-screen buttons, drag: move)
+---------------------------------------------------------------------------
+
+local minimapButton = CreateFrame("Button", "FoodOptimizerMinimapButton", Minimap)
+minimapButton:SetSize(31, 31)
+minimapButton:SetFrameStrata("MEDIUM")
+minimapButton:SetFrameLevel(8)
+minimapButton:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+minimapButton:RegisterForDrag("LeftButton")
+minimapButton:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+minimapButton:Hide() -- shown once the saved settings are loaded
+
+do
+    local background = minimapButton:CreateTexture(nil, "BACKGROUND")
+    background:SetSize(20, 20)
+    background:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+    background:SetPoint("TOPLEFT", 7, -5)
+
+    local icon = minimapButton:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(17, 17)
+    icon:SetTexture("Interface\\Icons\\INV_Misc_Fork&Knife")
+    icon:SetTexCoord(0.05, 0.95, 0.05, 0.95)
+    icon:SetPoint("TOPLEFT", 7, -6)
+
+    local border = minimapButton:CreateTexture(nil, "OVERLAY")
+    border:SetSize(53, 53)
+    border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+    border:SetPoint("TOPLEFT")
+end
+
+local DEFAULT_MINIMAP_ANGLE = 225 -- degrees, bottom-left of the minimap
+
+local function UpdateMinimapPosition()
+    local angle = math.rad(DB.minimap.angle or DEFAULT_MINIMAP_ANGLE)
+    local radius = Minimap:GetWidth() / 2 + 5
+    minimapButton:ClearAllPoints()
+    minimapButton:SetPoint("CENTER", Minimap, "CENTER", math.cos(angle) * radius, math.sin(angle) * radius)
+end
+
+local function ApplyMinimapButton()
+    UpdateMinimapPosition()
+    minimapButton:SetShown(not DB.minimap.hidden)
+end
+
+local function MinimapDragUpdate()
+    local mx, my = Minimap:GetCenter()
+    local cx, cy = GetCursorPosition()
+    local scale = Minimap:GetEffectiveScale()
+    DB.minimap.angle = math.deg(math.atan2(cy / scale - my, cx / scale - mx))
+    UpdateMinimapPosition()
+end
+
+minimapButton:SetScript("OnDragStart", function(self)
+    self:SetScript("OnUpdate", MinimapDragUpdate)
+end)
+minimapButton:SetScript("OnDragStop", function(self)
+    self:SetScript("OnUpdate", nil)
+end)
+
+minimapButton:SetScript("OnClick", function(_, mouseButton)
+    if mouseButton == "RightButton" then
+        if SetButtonsShown(not CharDB.shown) then
+            RefreshPanel()
+        end
+    else
+        panel:SetShown(not panel:IsShown())
+    end
+end)
+
+minimapButton:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:SetText("Food Optimizer")
+    GameTooltip:AddLine("Left-click to open the order panel.", 1, 1, 1)
+    GameTooltip:AddLine("Right-click to show or hide the on-screen buttons.", 1, 1, 1)
+    GameTooltip:AddLine("Drag to move. /fo minimap to hide this icon.", 0.7, 0.7, 0.7)
+    GameTooltip:Show()
+end)
+minimapButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
 ---------------------------------------------------------------------------
 -- Refresh + events
@@ -749,6 +947,7 @@ local function InitDB()
     DB.points = nil
     DB.order = DB.order or {}
     DB.ignored = DB.ignored or {}
+    DB.minimap = DB.minimap or {} -- { angle = degrees, hidden = bool }
     for _, cat in ipairs(CATEGORIES) do
         DB.order[cat.key] = DB.order[cat.key] or {}
         DB.ignored[cat.key] = DB.ignored[cat.key] or {}
@@ -808,6 +1007,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
         LogLoadState(event)
         InitDB()
         ApplyButtonSettings()
+        ApplyMinimapButton()
     elseif event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then
         LogLoadState(event)
         -- If the client (re)assigned the saved variables after ADDON_LOADED, switch to its tables
@@ -816,6 +1016,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
         end
         -- Re-apply after the UI has finished loading, in case anything moved the frame meanwhile
         ApplyButtonSettings()
+        ApplyMinimapButton()
         RefreshPanel()
         QueueRefresh()
     elseif event == "PLAYER_REGEN_ENABLED" then
@@ -941,6 +1142,11 @@ SlashCmdList.FOODOPTIMIZER = function(msg)
         CharDB.locked = (cmd == "lock")
         ApplyLock()
         RefreshPanel()
+    elseif cmd == "minimap" then
+        DB.minimap.hidden = not DB.minimap.hidden
+        ApplyMinimapButton()
+        Print(DB.minimap.hidden and "Minimap icon hidden. Type /fo minimap to bring it back."
+            or "Minimap icon shown.")
     elseif cmd == "debug" then
         ShowDebugWindow(BuildDebugText())
     else
@@ -948,6 +1154,7 @@ SlashCmdList.FOODOPTIMIZER = function(msg)
         Print("/fo show | hide - toggle the on-screen buttons")
         Print("/fo lock | unlock - lock or unlock the button position")
         Print("/fo reset - reset the button position")
+        Print("/fo minimap - show or hide the minimap icon")
         Print("/fo debug - show how the saved settings were loaded")
     end
 end
